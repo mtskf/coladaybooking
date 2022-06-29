@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { Backdrop, CircularProgress } from '@mui/material';
 import { bufferToHex } from "ethereumjs-util";
 import { encrypt } from "@metamask/eth-sig-util";
@@ -13,18 +13,7 @@ import SnackBar from "./SnackBar";
 import TableReference from "./TableReference";
 import rooms from "./RoomNames";
 import { Ticket, Slot, Snack } from "types";
-
-declare global {
-  interface Window {
-    ethereum: any;
-  }
-}
-
-declare module 'react' {
-  interface HTMLAttributes<T> extends AriaAttributes, DOMAttributes<T> {
-    disabled?: boolean;
-  }
-}
+import styles from "./styles.module.scss";
 
 const OPEN_AT = 8;
 const CLOSE_AT = 18;
@@ -36,7 +25,6 @@ const DEFAULT_SLOTS = [...Array(ROOM_NAMES.length)].map(() => [...Array(SLOT_LEN
   return { selected: false, disabled: false }
 }))
 const DEFAULT_TICKET = { roomId: 0, room: "", from: 0, to: 0, duration: 0, date: "", }
-
 const decryptedTitlesCache: string[] = [];
 let publicKey: Buffer | undefined;
 
@@ -55,9 +43,18 @@ const encryptWithPublicKey = (publicKey: Buffer, message: string) => {
   );
 }
 
+const usePrevious = (value: any, initialValue: any) => {
+  const ref = useRef(initialValue);
+  useEffect(() => {
+    ref.current = value;
+  });
+  return ref.current;
+};
+
 function BookingModule () {
   const { state } = useEth()
   const { state: { contract, accounts } } = useEth()
+
   const [slots, setSlots] = useState<Slot[][]>(DEFAULT_SLOTS);
   const [newTicket, setNewTicket] = useState<Ticket>(DEFAULT_TICKET)
   const [selectedTicket, setSelectedTicket] = useState<Ticket | null>(null);
@@ -65,6 +62,7 @@ function BookingModule () {
   const [ticketInfoModalShown, setTicketInfoModalShown] = useState(false);
   const [snack, setSnack] = useState<Snack>({});
   const [isLoading, setIsLoading] = useState(false);
+  const [isInitialized, setIsInitialized] = useState(false);
 
   const getSlots = async () => {
     try {
@@ -82,7 +80,6 @@ function BookingModule () {
       }));
       return slots;
     } catch (err) {
-      console.error(err);
       setSnack({ message: 'Error - Failed to retrieve data... Try reloading the page.', type: 'error', isActive: true });
       return;
     }
@@ -93,10 +90,8 @@ function BookingModule () {
       const res = await contract.methods.getTickets().call({ from: accounts[0] })
 
       if (!res || res.status === '0x0') {
-        throw new Error('Booking failed');
+        throw new Error('Faild getting tickets.');
       }
-
-      if (!res.length) return [];
 
       // filter out deleted events
       const activeTickets = res.filter((ticket: any) => ticket.isActive).map((ticket: any) => {
@@ -114,7 +109,6 @@ function BookingModule () {
       return activeTickets;
 
     } catch (err) {
-      console.error(err);
       setSnack({ message: 'Error - Failed to retrieve data... Try reloading the page.', type: 'error', isActive: true });
       return;
     }
@@ -137,11 +131,12 @@ function BookingModule () {
     for (const ticket of tickets) {
       const row = ticket.roomId;
       const col = ticket.from - OPEN_AT;
+      const duration = ticket.duration;
 
-      for (let i = 0; i < ticket.duration; i++) {
+      for (let i = 0; i < duration; i++) {
         const slot = slots[row][col + i];
         i || (slot.ticket = ticket!);
-        slot.disabled = true;
+        // slot.disabled = true;
         slot.booked = true;
       }
     }
@@ -155,6 +150,12 @@ function BookingModule () {
     setSlotsAndTickets(slots, tickets);
   }
 
+  const resetSelection = () => {
+    // deselect slots
+    slots.forEach(room => room.forEach(slot => slot.selected = false));
+    setSlots(slots);
+  };
+
   const cancelNewTicket = () => {
     // close the new event modal without saving
     resetSelection();
@@ -164,61 +165,73 @@ function BookingModule () {
   const saveTicket = async (ticket: Ticket) => {
     // save the new event to the blockchain
 
-    let title = ticket.title;
-    const { room, roomId, from, duration, isEncrypted } = ticket;
-
     // show loading spinner
     setIsLoading(true);
+
+    let title = ticket.title;
+    const { room, roomId, from, duration, isEncrypted } = ticket;
 
     // hide modal
     setNewTicketModalShown(false);
 
-    try {
-      // error handling
-      if (!room) {
-        throw new Error('Please fill in all the fields');
-      }
-
-      // encrypt title if required
-      if (isEncrypted) {
-        const isPubKeyAvailable = await getPublicKey();
-        if (!isPubKeyAvailable) {
-          throw new Error('Public key is not available');
-        }
-        try {
-          title = encryptWithPublicKey(publicKey!, title ?? ' ');
-        } catch (err) {
-          throw err;
-        }
-      }
-
-      // send event data to contract
-      try {
-        const res = await contract.methods.book(title, room, from, duration, isEncrypted).send({ from: accounts[0] })
-        if (!res || res.status === '0x0') {
-          throw new Error('Booking failed');
-        }
-      } catch (err) {
-        throw err;
-      }
-    } catch (err) {
-      console.error(err);
-      setSnack({ message: 'Error - Failed to save... Try later.', type: 'error', isActive: true });
-      resetSelection();
-      setIsLoading(false);
+    // error handling
+    if (!room) {
+      cancelNewTicket();
+      setSnack({ message: 'Error - Room not found.', type: 'error', isActive: true });
       return;
     }
 
-    // update slots
-    resetSelection();
+    // encrypt title if required
+    if (isEncrypted) {
+      const isPubKeyAvailable = await getPublicKey();
+      if (!isPubKeyAvailable) {
+        throw new Error('Public key is not available');
+      }
+      try {
+        title = encryptWithPublicKey(publicKey!, title ?? ' ');
+      } catch (err) {
+        cancelNewTicket();
+        setSnack({ message: 'Error - Encryption failded... Try later.', type: 'error', isActive: true });
+        return;
+      }
+    }
+
+    // update slots - add pending ticket
     const row = roomId;
     const col = from - OPEN_AT;
-    slots[row][col].ticket = { ...ticket, title, isEncrypted };
+    slots[row][col].ticket = { ...ticket, title };
     for (let i = 0; i < duration; i++) {
       slots[row][col + i].disabled = true;
       slots[row][col + i].booked = true;
     }
     setSlots(slots);
+
+    // hide loading spinner
+    setIsLoading(false);
+
+    // send event data to contract
+    try {
+      const res = await contract.methods.book(title, room, from, duration, isEncrypted).send({ from: accounts[0] })
+      if (!res || res.status === '0x0') {
+        throw new Error('Booking failed');
+      }
+    } catch (err) {
+
+      // TODO: remove pending ticket
+      if (slots[row][col].ticket.isPending) {
+        console.log('deleting pending ticket')
+        delete slots[row][col].ticket;
+        for (let i = 0; i < duration; i++) {
+          slots[row][col + i].disabled = false;
+          slots[row][col + i].booked = false;
+        }
+        setSlots(slots);
+      }
+
+      cancelNewTicket();
+      setSnack({ message: 'Error - Failed to save... Try later.', type: 'error', isActive: true });
+      return;
+    }
 
     // hide loading spinner
     setIsLoading(false);
@@ -230,40 +243,29 @@ function BookingModule () {
   const removeTicket = async (ticket: Ticket) => {
     // remove the event from the blockchain
 
-    // show loading spinner
-    setIsLoading(true);
+    // hide modal
+    setTicketInfoModalShown(false);
+
+    // TODO: make the ticket pending
+    ticket.isPending = true;
+    setSlots(slots);
 
     try {
       const res = await contract.methods.removeTicket(ticket.id).send({ from: accounts[0] })
       if (res.status === '0x0') {
         throw new Error('Transaction failed');
       }
+
+      // show success message
+      setSnack({ message: 'Event deleted!', type: 'success', isActive: true });
+
     } catch (err) {
-      console.error(err);
+      // clear the pending state of the ticket
+      ticket.isPending = false;
+      setSlots(slots);
+
       setSnack({ message: 'Error - Failed to delete event... Try later.', type: 'error', isActive: true });
-      setIsLoading(false);
-      return;
     }
-
-    // update slots
-    const row = ticket.roomId;
-    const col = ticket.from - OPEN_AT;
-    for (let i = 0; i < ticket.duration; i++) {
-      slots[row][col + i].disabled = false;
-      slots[row][col + i].booked = false;
-    }
-    delete slots[row][col].ticket;
-    setSlots(slots);
-
-    // close modal
-    setTicketInfoModalShown(false);
-    if (selectedTicket) setSelectedTicket(null);
-
-    // hide loading spinner
-    setIsLoading(false);
-
-    // show success message
-    setSnack({ message: 'Event deleted!', type: 'success', isActive: true });
   }
 
   const handleSelectSlots = async (slots: any[], selected: any[]) => {
@@ -277,18 +279,10 @@ function BookingModule () {
     const duration = selected.length;
     const to = from + duration;
     const date = TOMORROW;
-    const isEncrypted = false;
-    setNewTicket({ roomId, room, from, to, duration, date, isEncrypted })
+    setNewTicket({ roomId, room, from, to, duration, date })
 
     // showDialog
     setNewTicketModalShown(true);
-  };
-
-  const resetSelection = () => {
-    const newSlots = slots.map(row => row.map(slot => {
-      return { ...slot, selected: false };
-    }));
-    setSlots(newSlots);
   };
 
   const handleClickTicket = (e: Event, ticket: Ticket) => {
@@ -343,7 +337,14 @@ function BookingModule () {
 
   // when web3 is mounted, initialize data & event listener
   useEffect(() => {
-    if (!state.artifact || !state.contract || !accounts || !accounts[0]) return;
+    if (!state.artifact || !state.contract || !accounts || !accounts[0]) {
+      return;
+    }
+
+    setIsLoading(true);
+
+    // reset slots
+    setSlots(DEFAULT_SLOTS);
 
     // reset publicKey
     publicKey = undefined; // eslint-disable-line
@@ -370,6 +371,13 @@ function BookingModule () {
       contract.events.Updated().removeListener("data", loadSlots)
 
   }, [accounts]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // initial loading
+  useEffect(() => {
+    setTimeout(() => {
+      setIsInitialized(true);
+    }, 800);
+  }, []);
 
   const EventTable =
     <>
@@ -417,7 +425,7 @@ function BookingModule () {
     </>
 
   return (
-    <div className="BookingModule">
+    <div className={styles.bookingModule} data-initialized={isInitialized}>
       {
         !state.artifact ? <NoticeNoArtifact /> :
           !state.contract ? <NoticeWrongNetwork /> :
